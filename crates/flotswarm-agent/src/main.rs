@@ -18,6 +18,9 @@ use flotswarm_types::{ActionConfig, Envelope, ExecPlan, NotifyEvent, ShaCheck};
 use std::path::PathBuf;
 use std::time::Duration;
 
+const RECEIVE_BACKOFF_MIN: Duration = Duration::from_secs(1);
+const RECEIVE_BACKOFF_MAX: Duration = Duration::from_secs(60);
+
 struct Config {
     host: String,
     queue_url: String,
@@ -91,28 +94,61 @@ async fn main() -> Result<()> {
             tls::rustls_provider::CryptoMode::AwsLc,
         ))
         .build_https();
+    // The SDK sets no read or operation timeout by default. A connection whose
+    // path dies without a RST (e.g. opened while the network is still settling
+    // at boot) then leaves `receive_message` awaiting forever: the process stays
+    // up, systemd sees nothing wrong, and the queue backs up. Bound every call.
+    // The read and attempt limits must exceed the 20s long-poll wait.
+    let timeouts = aws_config::timeout::TimeoutConfig::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .read_timeout(Duration::from_secs(30))
+        .operation_attempt_timeout(Duration::from_secs(35))
+        .operation_timeout(Duration::from_secs(120))
+        .build();
     let shared = aws_config::defaults(aws_config::BehaviorVersion::latest())
         .http_client(http)
+        .timeout_config(timeouts)
         .load()
         .await;
     let sqs = aws_sdk_sqs::Client::new(&shared);
     let notifier = Notifier {
-        sns: cfg.sns_topic_arn.as_ref().map(|_| aws_sdk_sns::Client::new(&shared)),
+        sns: cfg
+            .sns_topic_arn
+            .as_ref()
+            .map(|_| aws_sdk_sns::Client::new(&shared)),
         topic_arn: cfg.sns_topic_arn.clone(),
         host: cfg.host.clone(),
     };
 
+    let mut backoff = RECEIVE_BACKOFF_MIN;
     loop {
-        let resp = sqs
+        let result = sqs
             .receive_message()
             .queue_url(&cfg.queue_url)
             .wait_time_seconds(20)
             .max_number_of_messages(10)
             // ApproximateReceiveCount lets the outcome note which retry this is.
-            .message_system_attribute_names(aws_sdk_sqs::types::MessageSystemAttributeName::ApproximateReceiveCount)
+            .message_system_attribute_names(
+                aws_sdk_sqs::types::MessageSystemAttributeName::ApproximateReceiveCount,
+            )
             .send()
             .await
-            .context("sqs receive_message")?;
+            .context("sqs receive_message");
+        // A failed receive (no network yet, timeout, throttling) is retried here
+        // with backoff rather than exiting; `--once` still fails fast.
+        let resp = match result {
+            Ok(r) => {
+                backoff = RECEIVE_BACKOFF_MIN;
+                r
+            }
+            Err(e) if !once => {
+                eprintln!("{e:#}; retrying in {}s", backoff.as_secs());
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(RECEIVE_BACKOFF_MAX);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
 
         for msg in resp.messages() {
             // Ok(()) => handled or cleanly-not-for-us → delete.
@@ -120,12 +156,17 @@ async fn main() -> Result<()> {
             match handle(&cfg, &notifier, msg).await {
                 Ok(()) => {
                     if let Some(rh) = msg.receipt_handle() {
-                        sqs.delete_message()
+                        // Non-fatal: an undeleted message is simply redelivered
+                        // after its visibility timeout, as it would be on restart.
+                        if let Err(e) = sqs
+                            .delete_message()
                             .queue_url(&cfg.queue_url)
                             .receipt_handle(rh)
                             .send()
                             .await
-                            .context("sqs delete_message")?;
+                        {
+                            eprintln!("sqs delete_message failed (will redeliver): {e}");
+                        }
                     }
                 }
                 Err(e) => eprintln!("message failed (→ DLQ after retries): {e:#}"),
@@ -141,7 +182,9 @@ async fn main() -> Result<()> {
 
 fn receive_count(msg: &aws_sdk_sqs::types::Message) -> u32 {
     msg.attributes()
-        .and_then(|a| a.get(&aws_sdk_sqs::types::MessageSystemAttributeName::ApproximateReceiveCount))
+        .and_then(|a| {
+            a.get(&aws_sdk_sqs::types::MessageSystemAttributeName::ApproximateReceiveCount)
+        })
         .and_then(|v| v.parse().ok())
         .unwrap_or(1)
 }
